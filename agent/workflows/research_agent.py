@@ -5,7 +5,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 ResearchAgentStatus = Literal[
@@ -25,8 +25,23 @@ class ResearchTask(BaseModel):
     topic: str = Field(min_length=1, max_length=500)
     objective: str = Field(default="", max_length=1000)
     priority: int = Field(default=3, ge=1, le=5)
+    task_type: Literal["web", "rag", "analysis"] = "web"
     context: dict[str, Any] = Field(default_factory=dict)
     allowed_tools: set[str] = Field(default_factory=lambda: {"web_search"})
+
+    @model_validator(mode="before")
+    @classmethod
+    def _default_tools_for_task_type(cls, value: Any) -> Any:
+        if not isinstance(value, Mapping):
+            return value
+        payload = dict(value)
+        if "allowed_tools" not in payload:
+            payload["allowed_tools"] = {
+                "web": {"web_search"},
+                "rag": {"rag_search"},
+                "analysis": {"python_executor"},
+            }.get(str(payload.get("task_type", "web")), {"web_search"})
+        return payload
 
     @field_validator("task_id", "topic")
     @classmethod
