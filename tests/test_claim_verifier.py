@@ -9,6 +9,19 @@ from common.config import settings
 
 
 class ClaimVerifierTests(unittest.TestCase):
+    def test_extract_claims_skips_headings_and_reference_lists(self):
+        report = """# Milvus 2026 研究报告
+正文研究表明，2024年企业的部署成本增长了20%，需要关注长期运维。
+## 参考来源
+[来源 1] 2024 年增长研究：https://example.com/2024
+## 进一步研究
+数据显示，2025年部署成本下降了10%，需要继续核对证据。
+"""
+        claims = ClaimVerifier().extract_claims(report)
+        self.assertEqual(len(claims), 2)
+        self.assertTrue(all("https://" not in claim for claim in claims))
+        self.assertTrue(all(not claim.startswith("#") for claim in claims))
+
     def test_unsupported_claim_is_reported(self):
         checks = ClaimVerifier().verify_report(
             "2024年该公司营收增长了20%，并在海外市场创下历史新高。",
@@ -49,6 +62,47 @@ class ClaimVerifierTests(unittest.TestCase):
         )
         self.assertEqual(checks[0].status, ClaimStatus.VERIFIED)
         self.assertEqual(checks[0].evidence_passages[0]["snippet_hash"], "passage_123")
+
+    def test_numeric_year_and_entity_mismatch_is_not_verified(self):
+        check = ClaimVerifier().verify_claim(
+            "2024年A公司营收增长35%",
+            [{"url": "https://example.com/a", "text": "2023年B公司营收增长18%"}],
+        )
+        self.assertNotEqual(check.status, ClaimStatus.VERIFIED)
+        self.assertIn("年份", check.notes)
+        self.assertIn("数值", check.notes)
+
+    def test_same_scope_numeric_conflict_is_contradicted(self):
+        check = ClaimVerifier().verify_claim(
+            "2024年A公司营收增长35%",
+            [{"url": "https://example.com/a", "text": "2024年A公司营收增长18%"}],
+        )
+        self.assertEqual(check.status, ClaimStatus.CONTRADICTED)
+        self.assertIn("35", check.notes)
+        self.assertIn("18", check.notes)
+
+    def test_semantic_verifier_can_refine_high_risk_claim(self):
+        calls = []
+
+        class FakeResponse:
+            content = '{"checks":[{"id":"c1","status":"contradicted","notes":"证据明确否定该结论"}]}'
+
+        def invoke(messages):
+            calls.append(messages)
+            return FakeResponse()
+
+        checks = ClaimVerifier().verify_report(
+            "The company's revenue increased in 2024 according to the annual report.",
+            [],
+            passages=[{
+                "url": "https://example.com/earnings",
+                "text": "The company's revenue increased in 2024.",
+                "quote": "The company's revenue increased in 2024.",
+            }],
+            semantic_invoke=invoke,
+        )
+        self.assertEqual(checks[0].status, ClaimStatus.CONTRADICTED)
+        self.assertEqual(len(calls), 1)
 
     def test_deep_evaluator_gate_persists_claims_and_forces_revision(self):
         class FakeModel:
