@@ -1,0 +1,1 @@
+"""PuzzleResearch modular FastAPI package."""

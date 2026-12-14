@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import time
 from collections.abc import Mapping
 from typing import Any, Literal
@@ -32,6 +33,7 @@ from agent.workflows.nodes import (
     writer_node,
     deep_writer_node,
     evaluator_node,
+    verifier_agent_node,
     revise_node,
     agent_tool_node,
     agent_plan_node,
@@ -43,6 +45,11 @@ from agent.workflows.research_budget import (
     DEFAULT_DEEPSEARCH_MAX_TOKENS,
 )
 from agent.workflows.research_tree import ResearchTree
+from agent.workflows.research_agent import ResearchTask
+from agent.workflows.research_budget import add_budget_tokens, estimate_tokens, refresh_research_budget
+from common.cancellation import check_state_cancellation
+
+logger = logging.getLogger(__name__)
 
 
 def _attempted_research_task_ids(state: AgentState) -> set[str]:
@@ -78,6 +85,22 @@ def fan_out_research_tasks(state: AgentState) -> list[Send] | str:
     ).strip()
     if budget_stop_reason:
         return "sources_review"
+
+    if isinstance(budget, Mapping):
+        try:
+            max_tokens = max(int(budget.get("max_tokens", 0) or 0), 0)
+            tokens_used = max(int(budget.get("tokens_used", 0) or 0), 0)
+            max_seconds = max(float(budget.get("max_seconds", 0) or 0), 0.0)
+            elapsed_seconds = max(float(budget.get("elapsed_seconds", 0) or 0), 0.0)
+        except (TypeError, ValueError, OverflowError):
+            max_tokens = tokens_used = 0
+            max_seconds = elapsed_seconds = 0.0
+        research_token_ceiling = max(1, int(max_tokens * 0.35))
+        if max_tokens and tokens_used >= research_token_ceiling:
+            return "sources_review"
+        research_seconds_ceiling = max_seconds * 0.6
+        if max_seconds and elapsed_seconds >= research_seconds_ceiling:
+            return "sources_review"
 
     tasks = [
         item
@@ -135,6 +158,12 @@ def research_task_worker_node(
     if not task_id or not topic:
         raise ValueError("研究 worker 的 task_id/topic 不能为空")
 
+    try:
+        task_contract = ResearchTask.model_validate(task)
+        task = task_contract.model_dump(mode="python")
+    except Exception as exc:
+        raise ValueError(f"研究任务契约无效：{exc}") from exc
+
     configurable = config.get("configurable", {}) if isinstance(config, Mapping) else {}
     configurable = dict(configurable) if isinstance(configurable, Mapping) else {}
     all_tasks = [
@@ -172,29 +201,44 @@ def research_task_worker_node(
     elapsed = max(float(prior_budget.get("elapsed_seconds", 0) or 0), 0.0)
     tokens = max(int(prior_budget.get("tokens_used", 0) or 0), 0)
     # Keep room for planning, coordination, writing, and evaluation calls.
-    research_token_ceiling = max(1, int(max_tokens * 0.5))
+    research_token_ceiling = max(1, int(max_tokens * 0.35))
     token_share = max(1, (research_token_ceiling - tokens) // worker_count)
-    seconds_share = max(0.1, (max_seconds - elapsed) / worker_count)
+    research_seconds_ceiling = max_seconds * 0.6
+    seconds_share = max(
+        0.1,
+        (research_seconds_ceiling - elapsed) / worker_count,
+    )
 
     # Each concurrent branch receives a disjoint slice of the remaining run budget.
+    branch_started_at = time.time()
     branch_budget = {
         **prior_budget,
+        "max_seconds": seconds_share,
+        "max_tokens": token_share,
         "elapsed_seconds": 0.0,
         "tokens_used": max(1, len(str(state.get("input", ""))) // 4),
+        "token_usage_by_stage": {},
         "searches_used": 0,
         "stop_reason": "",
-        "started_at_epoch": 0.0,
-        "last_updated_epoch": 0.0,
+        "started_at_epoch": branch_started_at,
+        "last_updated_epoch": branch_started_at,
     }
     artifacts["research_budget"] = branch_budget
     branch_state = {
-        **dict(state),
+        "input": str(state.get("input", "")),
+        "user_id": str(state.get("user_id", "") or ""),
+        "project_id": str(state.get("project_id", "") or ""),
+        "thread_id": str(state.get("thread_id", "") or ""),
+        "domain": state.get("domain", "general"),
+        "domain_config": dict(state.get("domain_config") or {}),
+        "cancel_token_id": state.get("cancel_token_id"),
+        "is_cancelled": bool(state.get("is_cancelled", False)),
         "research_plan": [topic],
         "research_tasks": [task],
+        "deepsearch_epoch": int(state.get("deepsearch_epoch", 1) or 1),
+        "deepsearch_query_history": [],
+        "deepsearch_artifacts": {"research_budget": branch_budget},
         "research_tree": {},
-        "research_agent_results": [],
-        "research_task_checkpoints": [],
-        "deepsearch_artifacts": artifacts,
         "active_research_task": task,
     }
     branch_config = dict(config or {})
@@ -203,13 +247,131 @@ def research_task_worker_node(
         "deepsearch_max_seconds": seconds_share,
         "deepsearch_max_tokens": token_share,
     }
-    result = deep_tree_search_node(branch_state, branch_config)
+    check_state_cancellation(branch_state, "research_task_worker_start")
+    task_type = task_contract.task_type
+    if task_type == "web":
+        result = deep_tree_search_node(branch_state, branch_config)
+    elif task_type == "rag":
+        result = _run_rag_research_task(branch_state, task_contract, branch_budget)
+    else:
+        result = _run_analysis_research_task(branch_state, task_contract, branch_budget)
     return {
         "research_task_checkpoints": [{
             "task_id": task_id,
             "result": result,
         }]
     }
+
+
+def _run_rag_research_task(
+    state: AgentState,
+    task: ResearchTask,
+    budget: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Search only the current user's document collection and normalize evidence."""
+    from urllib.parse import quote
+
+    from tools.document_search import search_document_chunks
+
+    check_state_cancellation(state, "rag_research_start")
+    refreshed = refresh_research_budget(budget)
+    if refreshed.get("stop_reason"):
+        return {"errors": [str(refreshed["stop_reason"])], "search_results": [], "sources": [], "passages": []}
+    owner_id = str(state.get("user_id", "") or "").strip()
+    if not owner_id:
+        return {"errors": ["RAG 研究任务缺少 user_id，已拒绝访问知识库"], "search_results": [], "sources": [], "passages": []}
+    try:
+        from common.config import settings as runtime_settings
+
+        if not bool(getattr(runtime_settings, "rag_enabled", False)):
+            return {"errors": ["RAG 未启用"], "search_results": [], "sources": [], "passages": []}
+        remaining_tokens = max(0, int(refreshed.get("max_tokens", 0) or 0) - int(refreshed.get("tokens_used", 0) or 0))
+        if remaining_tokens <= 0:
+            return {"errors": ["RAG worker token budget exhausted"], "search_results": [], "sources": [], "passages": []}
+        rows = search_document_chunks(
+            task.topic,
+            n_results=min(5, max(1, remaining_tokens // 120)),
+            owner_id=owner_id,
+        )
+    except Exception as exc:
+        logger.warning("RAG worker failed for %s", task.task_id, exc_info=True)
+        return {"errors": [f"RAG 检索失败：{str(exc)[:300]}"], "search_results": [], "sources": [], "passages": []}
+    check_state_cancellation(state, "rag_research_complete")
+    search_results, sources, passages = [], [], []
+    token_capacity = max(0, remaining_tokens - 24)
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        source_name = str(row.get("source", "document") or "document")
+        chunk_index = max(0, int(row.get("chunk_index", 0) or 0))
+        url = f"rag://{quote(source_name, safe='')}#chunk-{chunk_index}"
+        text_budget = max(0, min(1600, token_capacity))
+        text = str(row.get("text", "") or "").strip()[:text_budget]
+        if not text:
+            continue
+        title = f"知识库：{source_name}（片段 {chunk_index}）"
+        search_results.append({"query": task.topic, "title": title, "url": url, "snippet": text, "content": text, "provider": "rag", "score": float(row.get("score", 0) or 0), "chunk_index": chunk_index})
+        sources.append({"title": title, "url": url, "provider": "rag", "query": task.topic})
+        passages.append({"url": url, "page_title": title, "text": text, "heading_path": [source_name, f"片段 {chunk_index}"], "start_char": 0, "end_char": len(text), "method": "rag"})
+        token_capacity -= estimate_tokens(text)
+        if token_capacity <= 0:
+            break
+    summary = "\n".join(f"[{item['title']}] {item['snippet']}" for item in search_results)
+    tokens = estimate_tokens(summary)
+    next_budget = add_budget_tokens(refreshed, tokens, stage="rag_context")
+    return {
+        "search_results": search_results,
+        "sources": sources,
+        "passages": passages,
+        "fetched_pages": [],
+        "summary_notes": [summary] if summary else [],
+        "deepsearch_artifacts": {"research_budget": next_budget},
+        "research_agent_results": [{"task_id": task.task_id, "status": "completed" if search_results else "empty", "summary": summary, "findings": search_results, "sources": [item["url"] for item in sources], "tool_calls": ["rag_search"], "error": "", "elapsed_seconds": 0.0}],
+    }
+
+
+def _run_analysis_research_task(
+    state: AgentState,
+    task: ResearchTask,
+    budget: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Run deterministic descriptive statistics without accepting arbitrary code."""
+    import json
+
+    check_state_cancellation(state, "analysis_research_start")
+    refreshed = refresh_research_budget(budget)
+    if refreshed.get("stop_reason"):
+        return {"errors": [str(refreshed["stop_reason"])], "search_results": [], "sources": [], "passages": []}
+    values = task.context.get("numeric_values") or []
+    try:
+        remaining_tokens = max(0, int(refreshed.get("max_tokens", 0) or 0) - int(refreshed.get("tokens_used", 0) or 0))
+        if remaining_tokens < 32:
+            raise ValueError("分析任务剩余 Token 预算不足")
+        numeric_values = [float(value) for value in values if isinstance(value, (int, float)) and not isinstance(value, bool)][:min(30, max(2, remaining_tokens // 20))]
+        if len(numeric_values) < 2:
+            raise ValueError("可分析数值不足")
+        code = (
+            "import json, statistics\n"
+            f"values = {json.dumps(numeric_values)}\n"
+            "print(json.dumps({'count': len(values), 'sum': sum(values), 'mean': statistics.mean(values), 'median': statistics.median(values), 'min': min(values), 'max': max(values)}, ensure_ascii=False))"
+        )
+        from tools.python_executor import PythonExecutor
+
+        check_state_cancellation(state, "analysis_executor_start")
+        execution = PythonExecutor().execute(code, timeout_seconds=2.0, max_output_chars=2000)
+        if execution.timed_out or execution.return_code != 0:
+            raise RuntimeError(execution.error or "analysis execution failed")
+        payload = json.loads(execution.output.strip().splitlines()[-1])
+        check_state_cancellation(state, "analysis_executor_complete")
+        content = "基于已收集数值的描述性统计：" + json.dumps(payload, ensure_ascii=False)
+        source_urls = list(dict.fromkeys(str(item.get("source", "")) for item in task.context.get("numeric_evidence", []) if isinstance(item, Mapping) and item.get("source")))
+        url = source_urls[0] if source_urls else "analysis://derived/descriptive-statistics"
+        evidence = {"query": task.topic, "title": "Python 描述性统计", "url": url, "snippet": content, "content": content, "provider": "analysis", "derived_from": source_urls, "statistics": payload}
+        next_budget = add_budget_tokens(refreshed, estimate_tokens(content), stage="analysis_context")
+        return {"search_results": [evidence], "sources": [{"title": evidence["title"], "url": url, "provider": "analysis", "query": task.topic}], "passages": [{"url": url, "page_title": evidence["title"], "text": content, "heading_path": ["描述性统计"], "start_char": 0, "end_char": len(content), "method": "python_executor", "derived_from": source_urls}], "fetched_pages": [], "deepsearch_artifacts": {"research_budget": next_budget}, "research_agent_results": [{"task_id": task.task_id, "status": "completed", "summary": content, "findings": [evidence], "sources": source_urls or [url], "tool_calls": ["python_executor"], "error": "", "elapsed_seconds": 0.0}]}
+    except Exception as exc:
+        logger.warning("Analysis worker failed for %s", task.task_id, exc_info=True)
+        return {"errors": [f"分析任务失败：{str(exc)[:300]}"], "search_results": [], "sources": [], "passages": [], "fetched_pages": [], "research_agent_results": [{"task_id": task.task_id, "status": "failed", "summary": "", "findings": [], "sources": [], "tool_calls": [], "error": str(exc)[:300], "elapsed_seconds": 0.0}]}
 
 
 def research_task_aggregate_node(state: AgentState) -> dict[str, Any]:
@@ -251,7 +413,13 @@ def research_task_aggregate_node(state: AgentState) -> dict[str, Any]:
         if isinstance(item, Mapping) and item.get("id")
     }
     notes = list(state.get("summary_notes") or [])
+    branch_errors: list[str] = []
     for branch in branches:
+        branch_errors.extend(
+            str(error)[:500]
+            for error in (branch.get("errors") or [])
+            if str(error).strip()
+        )
         search_results.extend(
             item for item in (branch.get("search_results") or [])
             if isinstance(item, dict)
@@ -319,6 +487,21 @@ def research_task_aggregate_node(state: AgentState) -> dict[str, Any]:
             max(int(item.get("tokens_used", 0) or 0) - max(1, len(str(state.get("input", ""))) // 4), 0)
             for item in budgets
         )
+        combined_stage_usage = dict(base_budget.get("token_usage_by_stage") or {})
+        for item in budgets:
+            stage_usage = item.get("token_usage_by_stage") or {}
+            if not isinstance(stage_usage, Mapping):
+                continue
+            for stage, count in stage_usage.items():
+                try:
+                    combined_stage_usage[str(stage)] = (
+                        max(int(combined_stage_usage.get(str(stage), 0) or 0), 0)
+                        + max(int(count or 0), 0)
+                    )
+                except (TypeError, ValueError, OverflowError):
+                    continue
+        if combined_stage_usage:
+            combined["token_usage_by_stage"] = combined_stage_usage
         combined["searches_used"] = base_searches + sum(
             max(int(item.get("searches_used", 0) or 0), 0) for item in budgets
         )
@@ -371,6 +554,7 @@ def research_task_aggregate_node(state: AgentState) -> dict[str, Any]:
         "research_task_attempted_ids": sorted(current_ids),
         "deepsearch_artifacts": merged_artifacts,
         "summary_notes": notes,
+        "errors": branch_errors,
         "deepsearch_mode": "tree",
         "current_branch_id": tree_payload.get("root_id") if tree_payload else None,
         "current_step": 2,
@@ -379,6 +563,9 @@ def research_task_aggregate_node(state: AgentState) -> dict[str, Any]:
             {"task_id": task_id, "_clear": True} for task_id in current_ids
         ],
     }
+    merged_artifacts["sources"] = list(result["sources"])
+    merged_artifacts["fetched_pages"] = list(fetched_pages)
+    merged_artifacts["passages"] = list(passages)
     history = list(state.get("deepsearch_query_history") or [])
     result["deepsearch_query_history"] = [
         topic for topic in result["research_plan"]
@@ -397,6 +584,7 @@ def research_task_aggregate_node(state: AgentState) -> dict[str, Any]:
             "result_count": len(result["search_results"]),
             "source_count": len(result["sources"]),
             "tokens_used": combined_budget["tokens_used"],
+            "token_usage_by_stage": dict(combined_budget.get("token_usage_by_stage") or {}),
             "elapsed_seconds": combined_budget["elapsed_seconds"],
             "searches_used": combined_budget["searches_used"],
             "max_tokens": combined_budget["max_tokens"],
@@ -472,6 +660,7 @@ def create_research_graph(checkpointer=None, store=None):
     workflow.add_node("writer",writer_node)
     workflow.add_node("deep_writer",deep_writer_node)
     workflow.add_node("evaluator",evaluator_node)
+    workflow.add_node("verifier", verifier_agent_node)
     workflow.add_node("revise",revise_node)
     workflow.add_node("agent_plan",agent_plan_node)
     workflow.add_node("agent_fast_path", agent_fast_path_node)
@@ -635,7 +824,7 @@ def create_research_graph(checkpointer=None, store=None):
             or state.get("status") in {"cancelled", "failed"}
         ):
             return "finalize"
-        return "evaluator"
+        return "verifier" if state.get("route") == "deep" else "evaluator"
 
 
 
@@ -750,8 +939,9 @@ def create_research_graph(checkpointer=None, store=None):
     workflow.add_conditional_edges(
         "draft_review",
         draft_review_dispatch,
-        ["finalize", "evaluator"],
+        ["finalize", "verifier", "evaluator"],
     )
+    workflow.add_edge("verifier", "evaluator")
     def after_evaluation(state: AgentState) -> str:
         if use_hierarchical_agents and state.get("route") == "deep":
             return "coordinator"
@@ -761,6 +951,7 @@ def create_research_graph(checkpointer=None, store=None):
         "deep_followup": "deep_followup",
         "revise": "revise",
         "human_review": "human_review",
+        "finalize": "finalize",
     }
     if use_hierarchical_agents:
         evaluator_targets["coordinator"] = "coordinator"
@@ -770,9 +961,12 @@ def create_research_graph(checkpointer=None, store=None):
         after_evaluation,
         evaluator_targets,
     )
-    # Match Weaver: human draft review applies to the writer's initial draft;
-    # automated revisions return directly to evaluation.
-    workflow.add_edge("revise", "evaluator")
+    # Re-verify every revised deep-research report before evaluating it again.
+    workflow.add_conditional_edges(
+        "revise",
+        lambda state: "verifier" if state.get("route") == "deep" else "evaluator",
+        {"verifier": "verifier", "evaluator": "evaluator"},
+    )
     workflow.add_edge("human_review","finalize")
     workflow.add_edge("finalize",END)
 
@@ -827,11 +1021,11 @@ def _fan_out_to_search_node(
 
     queries = _collect_research_queries(state)
 
-    print(
-        "[fan_out]",
-        f"target={target_node}",
-        f"branches={len(queries)}",
-        f"queries={queries}",
+    logger.info(
+        "[fan_out] target=%s branches=%d queries=%s",
+        target_node,
+        len(queries),
+        queries,
     )
 
     return [
@@ -842,6 +1036,9 @@ def _fan_out_to_search_node(
                 "search_mode": search_mode,
                 "domain": state.get("domain", "general"),
                 "domain_config": state.get("domain_config", {}),
+                "research_budget": (state.get("deepsearch_artifacts") or {}).get("research_budget"),
+                "is_cancelled": state.get("is_cancelled", False),
+                "cancel_token_id": state.get("cancel_token_id"),
             },
         )
         for query in queries
@@ -896,7 +1093,7 @@ def fan_out_deep_searches(
 
 def evaluation_decision(
         state: AgentState
-) -> Literal["deep_followup","revise","human_review"]:
+) -> Literal["deep_followup","revise","human_review","finalize"]:
     """
     根据评估结果决定修订或结束。
 
@@ -908,6 +1105,8 @@ def evaluation_decision(
     verdict = str(
         state.get("verdict","pass")
     ).strip().lower()
+    if verdict == "evaluation_failed":
+        return "finalize"
 
     raw_missing_topics = state.get("missing_topics") or []
     if isinstance(raw_missing_topics, str):
@@ -967,11 +1166,9 @@ def evaluation_decision(
 
 
     if route == "deep" and budget_stop_reason:
-        print(
-            "[evaluation_decision]",
-            "route=human_review",
-            f"budget_stop_reason={budget_stop_reason}",
-            "budget_exhausted=True",
+        logger.info(
+            "[evaluation_decision] route=human_review budget_stop_reason=%s budget_exhausted=True",
+            budget_stop_reason,
         )
         return "human_review"
 
@@ -982,11 +1179,10 @@ def evaluation_decision(
         and deep_epoch < deep_max_epochs
         and not budget_stop_reason
     ):
-        print(
-            "[evaluation_decision]",
-            "route=deep_followup",
-            f"deep_epoch={deep_epoch}",
-            f"deep_max_epochs={deep_max_epochs}",
+        logger.info(
+            "[evaluation_decision] route=deep_followup deep_epoch=%s deep_max_epochs=%s",
+            deep_epoch,
+            deep_max_epochs,
         )
         return "deep_followup"
 
@@ -996,20 +1192,18 @@ def evaluation_decision(
         verdict == "revise"
         and revision_count < max_revisions
     ):
-        print(
-            "[evaluation_decision]",
-            "route=revise",
-            f"revision_count={revision_count}",
-            f"max_revisions={max_revisions}",
+        logger.info(
+            "[evaluation_decision] route=revise revision_count=%s max_revisions=%s",
+            revision_count,
+            max_revisions,
         )
         return "revise"
 
-    print(
-        "[evaluation_decision]",
-        "route=finalize",
-        f"verdict={verdict}",
-        f"revision_count={revision_count}",
-        f"max_revisions={max_revisions}",
+    logger.info(
+        "[evaluation_decision] route=finalize verdict=%s revision_count=%s max_revisions=%s",
+        verdict,
+        revision_count,
+        max_revisions,
     )
 
     return "human_review"
