@@ -231,13 +231,39 @@ def _writer_evidence_ledger(results, passages, knowledge, question, char_budget)
         if isinstance(passage, Mapping) and passage.get("url") and passage.get("text"):
             by_url.setdefault(str(passage["url"]).rstrip("/"), []).append(passage)
     evidence = []
-    per_source = max(0, char_budget // max(1, len(results)))
-    for item in results:
+    budget = max(0, int(char_budget or 0))
+
+    def priority(item):
+        url = str(item.get("url") or "").lower()
+        text = " ".join(str(item.get(key) or "") for key in ("title", "snippet", "content")).lower()
+        relevance = sum(term in text for term in terms)
+        score = float(item.get("score") or 0.0)
+        return (url.startswith("rag://"), relevance, score, bool(by_url.get(url.rstrip("/"))))
+
+    # When the budget is tight, keep fewer complete excerpts rather than
+    # emitting a ledger full of sentence fragments.  RAG passages are given
+    # priority because they are usually the user's highest-value evidence.
+    ranked = sorted(enumerate(results), key=lambda pair: priority(pair[1]), reverse=True)
+    if budget and ranked:
+        min_chars = 220
+        keep_count = max(1, min(len(ranked), budget // min_chars))
+        keep = {index for index, _ in ranked[:keep_count]}
+    else:
+        keep = set()
+    per_source = max(0, budget // max(1, len(keep))) if keep else 0
+
+    for index, item in enumerate(results):
         url = str(item.get("url") or "")
+        if keep and index not in keep:
+            evidence.append({"title": item.get("title", ""), "url": url, "query": item.get("query", ""), "passages": []})
+            continue
         candidates = by_url.get(url.rstrip("/"), [])
         candidates = sorted(candidates, key=lambda p: -sum(t in (str(p.get("heading", "")) + str(p.get("text", ""))).lower() for t in terms))
         excerpts = []
-        remaining = per_source
+        allocation = per_source
+        if url.lower().startswith("rag://"):
+            allocation = max(allocation, min(320, budget))
+        remaining = allocation
         for passage in candidates:
             if remaining <= 0:
                 break

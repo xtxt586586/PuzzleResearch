@@ -71,6 +71,9 @@ _METRIC_RE = {
     "cost": re.compile(r"成本|费用|\bcosts?\b|\bexpenses?\b", re.I),
     "population": re.compile(r"人口|\bpopulation\b", re.I),
     "inflation": re.compile(r"通胀|通货膨胀|\binflation\b", re.I),
+    "latency": re.compile(r"延迟|时延|\blatency\b|\bp(?:50|95|99)\b", re.I),
+    "throughput": re.compile(r"吞吐|\bqps\b|\btps\b|\bthroughput\b", re.I),
+    "memory": re.compile(r"内存|\bmemory\b|\bram\b", re.I),
 }
 _UNIT_NAMES = {
     "percent": "%", "pct": "%", "percentage point": "个百分点",
@@ -109,6 +112,10 @@ def _fact_anchors(text: str) -> _FactAnchors:
                 continue
         numbers.add((Decimal(raw.replace(",", "")), _UNIT_NAMES.get(unit, unit)))
     names = []
+    names.extend(
+        match.group(0).strip().casefold().replace(" ", "")
+        for match in re.finditer(r"(?:模块|module)\s*[A-Za-z][A-Za-z0-9_-]*", text, re.I)
+    )
     for match in _CN_ENTITY_RE.finditer(text):
         name = match.group(1).strip()
         if re.match(r"[\u4e00-\u9fff]", name):
@@ -140,33 +147,32 @@ def _anchor_difference(
     notes = []
     if claim.entities and not claim.entities <= evidence.entities:
         notes.append(f"实体不匹配：主张 {_display_anchors(claim.entities)}；证据 {_display_anchors(evidence.entities)}")
-    if claim.years and claim.years != evidence.years:
+    if claim.years and not claim.years <= evidence.years:
         notes.append(f"年份口径不匹配：主张 {_display_anchors(claim.years)}；证据 {_display_anchors(evidence.years)}")
     if claim.metrics and not claim.metrics <= evidence.metrics:
         notes.append(f"指标不匹配：主张 {_display_anchors(claim.metrics)}；证据 {_display_anchors(evidence.metrics)}")
-    # Multiple named entities/metrics in the same quantitative clause prevent
-    # assigning the value to the right subject without a richer parser.
-    if claim.numbers and (
-        (evidence.entities and evidence.entities != claim.entities)
-        or (evidence.metrics and evidence.metrics != claim.metrics)
-        or (evidence.years and evidence.years != claim.years)
-        or len(evidence.entities) > 1 or len(evidence.metrics) > 1 or len(evidence.years) > 1
-    ):
-        if not notes:
-            notes.append("数值无法绑定到唯一且一致的实体、指标和年份")
-    evidence_in_claim_units = frozenset(item for item in evidence.numbers if item[1] in {v[1] for v in claim.numbers})
-    if claim.numbers and evidence_in_claim_units != claim.numbers:
+    def compatible(value, unit):
+        return any(other == value and (not unit or not other_unit or unit == other_unit)
+                   for other, other_unit in evidence.numbers)
+
+    evidence_in_claim_units = frozenset(item for item in evidence.numbers if any(
+        value == item[0] and (not unit or not item[1] or unit == item[1])
+        for value, unit in claim.numbers
+    ))
+    if claim.numbers and not all(compatible(value, unit) for value, unit in claim.numbers):
+        same_scope = (
+            not notes and len(claim.entities) == len(claim.metrics) == 1
+            and claim.entities == evidence.entities and claim.metrics == evidence.metrics
+            and claim.years <= evidence.years
+            and len(evidence.numbers) == 1
+        )
         number_note = (
             f"数值不匹配：主张 {_display_anchors(claim.numbers)}；"
             f"证据 {_display_anchors(evidence.numbers)}"
         )
-        same_scope = (
-            not notes and len(claim.entities) == len(claim.metrics) == 1
-            and claim.entities == evidence.entities and claim.metrics == evidence.metrics
-            and claim.years == evidence.years
-        )
         if (
-            same_scope and len(claim.numbers) == len(evidence_in_claim_units) == 1
+            same_scope and len(claim.numbers) == 1
+            and len(evidence.numbers) == 1
             and len(evidence.numbers) == 1 and claim.numbers.isdisjoint(evidence_in_claim_units)
         ):
             return ClaimStatus.CONTRADICTED, number_note
@@ -186,6 +192,8 @@ class ClaimVerifier:
         in_references = False
         for line in report.splitlines():
             stripped = line.strip()
+            if "|" in stripped and stripped.count("|") >= 2:
+                continue
             heading = re.match(r"^#{1,6}\s*(.+?)\s*#*\s*$", stripped)
             if heading:
                 title = heading.group(1).strip().lower().rstrip("：:")
@@ -201,6 +209,8 @@ class ClaimVerifier:
         for candidate in candidates:
             text = candidate.strip()
             if len(text) < 20:
+                continue
+            if re.match(r"^(?:建议|需要|应当|应|可考虑|若要|如果要|建议采集|应补充|应记录|应增加)", text):
                 continue
             lowered = text.lower()
             has_signal = any(marker in lowered for marker in _CLAIM_MARKERS)
@@ -327,6 +337,18 @@ class ClaimVerifier:
             text = str(item.get("text") or "").strip()
             # Do not assemble a purported fact from different sentences of a page.
             segments = _CLAUSE_RE.split(text) if anchors.numbers or anchors.years or anchors.entities else [text]
+            # A single fetched paragraph can contain A/B/C (or several
+            # metrics).  Add a local window around the claimed entity so the
+            # numeric anchors are compared within the same scope.
+            if anchors.entities and len(_fact_anchors(text).entities) > 1:
+                localized = []
+                lowered = text.casefold().replace(" ", "")
+                for entity in anchors.entities:
+                    marker = entity.replace(" ", "")
+                    position = lowered.find(marker)
+                    if position >= 0:
+                        localized.append(text[max(0, position):position + 180])
+                segments = localized or segments
             for segment in segments:
                 segment_fact = _fact_text(segment)
                 overlap = len(claim_tokens & self._tokenize(segment_fact))

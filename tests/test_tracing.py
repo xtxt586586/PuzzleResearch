@@ -149,6 +149,21 @@ class TracingTests(unittest.TestCase):
             "工具失败",
         )
 
+    def test_finishing_specific_stream_model_span_counts_one_call_and_usage(self):
+        from common.tracing import Trace, TracingContext
+
+        trace = Trace(thread_id="trace-stream-001")
+        context = TracingContext("trace-stream-001", TraceStore())
+        span = context.start_span("ChatOpenAI", SpanKind.LLM_CALL, model="test-model")
+        context.finish_span(span)
+        span.set_tokens(120, 35)
+        # A stream is represented by one span; repeated chunks do not create
+        # additional LLM_CALL spans.
+        self.assertEqual(len([item for item in context.trace.spans if item.kind == SpanKind.LLM_CALL]), 1)
+        self.assertEqual(context.trace.get_summary()["total_llm_calls"], 1)
+        self.assertEqual(context.trace.get_summary()["total_input_tokens"], 120)
+        self.assertEqual(context.trace.get_summary()["total_output_tokens"], 35)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -387,6 +387,25 @@ class TracingContext:
         span = self._stack.pop()
         span.finish(status, error)
 
+    def finish_span(
+        self,
+        span: TraceSpan,
+        status: SpanStatus = SpanStatus.SUCCESS,
+        error: str | None = None,
+    ) -> None:
+        """Finish a specific span when streaming events interleave.
+
+        Model stream events can arrive interleaved across concurrent branches;
+        relying on the LIFO stack would otherwise close the wrong span.
+        """
+        if span.end_time is not None:
+            return
+        span.finish(status, error)
+        try:
+            self._stack.remove(span)
+        except ValueError:
+            pass
+
     def finish(self) -> Trace:
         while self._stack:
             self.end_span()

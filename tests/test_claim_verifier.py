@@ -81,6 +81,26 @@ class ClaimVerifierTests(unittest.TestCase):
         self.assertIn("35", check.notes)
         self.assertIn("18", check.notes)
 
+    def test_same_paragraph_multi_entity_numeric_claim_uses_local_scope(self):
+        check = ClaimVerifier().verify_claim(
+            "模块 A 的 P95 延迟为 42",
+            [{"url": "rag://note#chunk-0", "text": "模块 A：P95 延迟 42ms，QPS 1180，内存 256MB。模块 B：P95 延迟 58ms，QPS 920，内存 384MB。模块 C：P95 延迟 35ms，QPS 1350，内存 192MB。"}],
+        )
+        self.assertEqual(check.status, ClaimStatus.VERIFIED)
+
+    def test_extract_claims_skips_markdown_tables_and_recommendations(self):
+        report = """| 模块 | P95 延迟 |\n|---|---|\n| A | 42ms |\n建议采集 P50/P95/P99 并补充测试环境。\n研究数据显示模块 A 的 P95 延迟为 42ms。"""
+        claims = ClaimVerifier().extract_claims(report)
+        self.assertEqual(len(claims), 1)
+        self.assertIn("42ms", claims[0])
+
+    def test_unitless_number_matches_unit_bearing_evidence(self):
+        check = ClaimVerifier().verify_claim(
+            "模块 A 的延迟为 42",
+            [{"url": "rag://note#chunk-0", "text": "模块 A 的延迟为 42ms。"}],
+        )
+        self.assertEqual(check.status, ClaimStatus.VERIFIED)
+
     def test_semantic_verifier_can_refine_high_risk_claim(self):
         calls = []
 

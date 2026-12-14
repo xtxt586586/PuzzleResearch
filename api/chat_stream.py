@@ -120,6 +120,25 @@ def _safe_generated_artifact(item: Mapping[str, Any]) -> bool:
     )
 
 
+def _usage_tokens(event_data: Any) -> tuple[int, int]:
+    if not isinstance(event_data, Mapping):
+        return 0, 0
+    candidates = [event_data]
+    for key in ("output", "response_metadata", "usage_metadata", "usage"):
+        value = event_data.get(key)
+        if isinstance(value, Mapping):
+            candidates.append(value)
+    input_tokens = output_tokens = 0
+    for item in candidates:
+        input_tokens = max(input_tokens, int(item.get("input_tokens", item.get("prompt_tokens", 0)) or 0))
+        output_tokens = max(output_tokens, int(item.get("output_tokens", item.get("completion_tokens", 0)) or 0))
+        usage = item.get("usage_metadata")
+        if isinstance(usage, Mapping):
+            input_tokens = max(input_tokens, int(usage.get("input_tokens", 0) or 0))
+            output_tokens = max(output_tokens, int(usage.get("output_tokens", 0) or 0))
+    return input_tokens, output_tokens
+
+
 def _runtime_event_to_legacy_events(
     event: RuntimeEvent,
 ) -> list[dict[str, Any]]:
@@ -646,6 +665,7 @@ async def _iter_chat_events(
     )
     trace_context = trace_scope.__enter__()
     trace_root_closed = False
+    active_model_spans: dict[str, Any] = {}
 
     if trace_context is not None:
         trace_context.start_span(
@@ -845,41 +865,54 @@ async def _iter_chat_events(
                     or runtime_event.event
                 )
 
-                if runtime_event.event == "on_tool_start":
+                event_data = runtime_event.data
+                event_name = runtime_event.name or runtime_event.event
+                event_run_id = str(runtime_event.run_id or "")
+
+                if runtime_event.event in {"on_chat_model_start", "on_llm_start"}:
+                    span = trace_context.start_span(
+                        event_name,
+                        SpanKind.LLM_CALL,
+                        model=str(configurable.get("model", "")),
+                        attributes={"event": runtime_event.event, "run_id": event_run_id},
+                    )
+                    active_model_spans[event_run_id] = span
+                elif runtime_event.event in {"on_chat_model_end", "on_llm_end"}:
+                    span = active_model_spans.pop(event_run_id, None)
+                    if span is not None:
+                        input_tokens, output_tokens = _usage_tokens(event_data)
+                        span.set_tokens(input_tokens, output_tokens)
+                        trace_context.finish_span(span)
+                elif runtime_event.event in {"on_chat_model_stream", "on_llm_stream"}:
+                    # A stream event is a chunk of an already-counted model
+                    # call, not a new LLM invocation.
+                    pass
+                elif runtime_event.event in {"on_chat_model_error", "on_llm_error"}:
+                    span = active_model_spans.pop(event_run_id, None)
+                    if span is not None:
+                        trace_context.finish_span(span, SpanStatus.ERROR, str(event_data))
+                elif runtime_event.event == "on_tool_start":
                     span_kind = SpanKind.TOOL_CALL
-                elif runtime_event.event in {
-                    "on_chat_model_start",
-                    "on_chat_model_stream",
-                    "on_llm_start",
-                    "on_llm_end",
-                }:
-                    span_kind = SpanKind.LLM_CALL
                 elif "chain" in runtime_event.event:
                     span_kind = SpanKind.NODE
                 else:
                     span_kind = SpanKind.CUSTOM
-
-                span = trace_context.start_span(
-                    event_name,
-                    span_kind,
-                    model=str(
-                        configurable.get("model", "")
-                    ),
-                    attributes={
-                        "event": runtime_event.event,
-                    },
-                )
-
-                event_data = runtime_event.data
-
-                if runtime_event.event.endswith("_error"):
-                    error_text = str(event_data)
-                    trace_context.end_span(
-                        SpanStatus.ERROR,
-                        error_text,
+                if runtime_event.event not in {
+                    "on_chat_model_start", "on_llm_start",
+                    "on_chat_model_end", "on_llm_end",
+                    "on_chat_model_stream", "on_llm_stream",
+                    "on_chat_model_error", "on_llm_error",
+                }:
+                    span = trace_context.start_span(
+                        event_name,
+                        span_kind,
+                        model=str(configurable.get("model", "")),
+                        attributes={"event": runtime_event.event},
                     )
-                else:
-                    trace_context.end_span()
+                    if runtime_event.event.endswith("_error"):
+                        trace_context.end_span(SpanStatus.ERROR, str(event_data))
+                    else:
+                        trace_context.end_span()
 
             for payload in _runtime_event_to_legacy_events(
                 runtime_event

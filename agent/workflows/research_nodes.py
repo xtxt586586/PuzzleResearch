@@ -1002,11 +1002,18 @@ def search_node(
         remaining = float(budget.get("max_seconds", 0) or 0) - float(budget.get("elapsed_seconds", 0) or 0) if budget else None
         limit = max(0, int(getattr(settings, "deepsearch_selective_fetch_max_urls", 3)))
         urls = _select_fetch_urls(search_results, query, limit) if limit else []
-        if budget and (budget.get("stop_reason") or (remaining is not None and remaining <= timeout * 3)):
+        # A tree worker may receive only a fraction of the global time budget.
+        # Do not discard every fetch merely because the remaining branch budget
+        # is below the full reader timeout.  Reserve a small safety window and
+        # shrink the fetch deadline to the time actually available.
+        if budget and (budget.get("stop_reason") or (remaining is not None and remaining <= 3.0)):
             urls = []
         try:
             if urls:
-                pages = _fetch_with_deadline(urls, state, max(0.1, timeout * 3))
+                fetch_deadline = timeout
+                if remaining is not None:
+                    fetch_deadline = min(timeout, max(3.0, remaining * 0.5))
+                pages = _fetch_with_deadline(urls, state, max(0.1, fetch_deadline))
                 fetched_pages = [page.to_dict() for page in pages]
                 passages = passages_from_fetched_pages(fetched_pages)
         except Exception:

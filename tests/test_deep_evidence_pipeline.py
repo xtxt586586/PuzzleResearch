@@ -90,6 +90,14 @@ class DeepEvidencePipelineTests(unittest.TestCase):
                 search_node({"query": "database", "search_mode": "deep", "is_cancelled": True})
             fetcher.assert_not_called()
 
+    def test_tree_branch_budget_still_allows_selective_fetch(self):
+        with patch.object(settings, "deepsearch_enable_research_fetcher", True), patch.object(settings, "research_fetch_timeout_s", 25.0), patch("agent.workflows.nodes.SearchManager") as manager, patch("agent.workflows.nodes.ContentFetcher") as fetcher:
+            manager.return_value.search.return_value = [{"title": "doc", "url": "https://docs.example.org/doc", "snippet": "database documentation"}]
+            fetcher.return_value.fetch_many.return_value = [FetchedPage(url="https://docs.example.org/doc", raw_url="https://docs.example.org/doc", method="direct_http", text="full evidence", http_status=200)]
+            result = search_node({"query": "database", "search_mode": "deep", "research_budget": {"max_seconds": 60, "elapsed_seconds": 0, "max_tokens": 5000, "tokens_used": 0, "stop_reason": ""}})
+            self.assertEqual(len(result["fetched_pages"]), 1)
+            fetcher.return_value.fetch_many.assert_called_once()
+
     def test_fetch_ranks_and_extracts_offsets_and_survives_errors(self):
         results = [
             {"title": "forum", "url": "https://forum.example/a", "snippet": "short"},
@@ -132,6 +140,16 @@ class DeepEvidencePipelineTests(unittest.TestCase):
         self.assertGreater(len(prompt), 5 * 350)
         self.assertTrue(result["compressed_knowledge"]["facts"])
         self.assertEqual(result["compressed_knowledge"]["conflicts"][0]["claim"], "conflict marker")
+
+    def test_writer_ledger_preserves_rag_excerpt_when_budget_is_tight(self):
+        from agent.workflows.writer_evaluator_nodes import _writer_evidence_ledger
+        rag = {"url": "rag://note#chunk-0", "title": "内部笔记", "content": "", "score": 0.1}
+        web = {"url": "https://example.org", "title": "方法论", "content": "background " * 100, "score": 0.2}
+        passage = {"url": rag["url"], "text": ("模块 A：P95 延迟 42ms，QPS 1180，内存 256MB。" * 6), "heading_path": ["指标"]}
+        ledger = _writer_evidence_ledger([web, rag], [passage], {}, "模块 A 性能", 300)
+        rag_entry = next(item for item in ledger if item["url"].startswith("rag://"))
+        self.assertGreaterEqual(len(rag_entry["passages"][0]["text"]), 150)
+        self.assertIn("42ms", rag_entry["passages"][0]["text"])
 
     def test_exhausted_budget_uses_rules_without_model(self):
         state = {"input": "database", "search_results": [{"url": "https://example.org/doc", "title": "doc", "snippet": "evidence"}], "deepsearch_artifacts": {"research_budget": {"max_tokens": 100, "tokens_used": 100}}}
